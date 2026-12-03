@@ -8,7 +8,7 @@ Die Tools sind für den Einsatz in beliebigen Kundenumgebungen gebaut. Sie entha
 
 | Tool | Zweck |
 |---|---|
-| [CX-Wartung](tools/CX-Wartung/) | Firmware-Updates in Wellen mit Vorabprüfung, Backup, Hostname, Gateway/DNS/NTP, STP-Prioritäten, VLANs/Trunks, Banner, Inventar, Passwortwechsel |
+| [CX-Wartung](tools/CX-Wartung/) | Firmware-Updates in Wellen mit Vorabprüfung, Backup, Hostname, Gateway/DNS/NTP, STP-Prioritäten, VLANs/Trunks mit Auto-Rollback (ausrollen, einzelne VLANs hinzufügen/umbenennen/entfernen), Banner, Inventar, Passwortwechsel |
 
 Weitere Tools folgen jeweils in einem eigenen Ordner unter `tools/`.
 

@@ -19,7 +19,10 @@
     Banner   - setzt leeren motd (ersetzt Default "Please register..."), entfernt exec-Banner, write memory
     Inventar - Rack -> snmp-server system-location, Inventar-Nr. -> snmp-server system-contact, write memory
     STP      - Priorities aus switches.csv, Pruefung Bridge-/Root-Priority nach jedem Geraet, write memory
-    VLAN     - VLANs aus vlans.csv, Trunks aus trunks.csv, Pruefung, write memory
+    VLAN     - VLANs aus vlans.csv, Trunks aus trunks.csv, mit Auto-Rollback (checkpoint auto), Pruefung, write memory
+    VlanSet    - EIN VLAN hinzufuegen oder umbenennen: -VlanId <ID> -VlanName <Name>. Traegt es in vlans.csv ein und gleicht alle Switches ab (wie VLAN)
+    VlanRemove - EIN VLAN entfernen: -VlanId <ID>. Prueft vorher alle Switches (Abbruch, wenn noch Ports im VLAN sind), nimmt es von allen Trunks,
+                 loescht es und streicht es aus vlans.csv
 
   -DryRun  zeigt nur an, was passieren wuerde (keine Verbindung, keine Aenderung).
   -Only    nur eine IP bearbeiten (Einzeltest).
@@ -32,6 +35,9 @@
   - Neustart-Phasen pruefen VORHER auf allen Zielen die Ziel-Partition. Passt eine nicht -> Abbruch, nichts startet neu.
   - Vor jedem Neustart und zwischen Gruppen: Bestaetigung mit "JA".
   - Jeder Fehler stoppt das Skript. Log unter .\logs\
+  - VLAN-Phasen (VLAN, VlanSet, VlanRemove): vor der Aenderung 'checkpoint auto <RollbackMin>' (Standard 5). Bestaetigt und gespeichert wird erst,
+    wenn der Switch danach ueber eine NEUE SSH-Verbindung erreichbar ist und VLANs und Trunk-Ports stimmen.
+    Sonst stellt der Switch nach Ablauf der Zeit selbst den alten Stand wieder her. -RollbackMin 0 schaltet das ab.
 
 .EXAMPLE
   .\CX-Wartung.ps1 -Phase Backup
@@ -42,7 +48,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Backup', 'Stage1', 'Stage2', 'Welle1', 'Welle2', 'Cores', 'STP', 'VLAN', 'Basis', 'Hostname', 'Banner', 'Inventar', 'Passwort')]
+    [ValidateSet('Backup', 'Stage1', 'Stage2', 'Welle1', 'Welle2', 'Cores', 'STP', 'VLAN', 'VlanSet', 'VlanRemove', 'Basis', 'Hostname', 'Banner', 'Inventar', 'Passwort')]
     [string]$Phase,
 
     [string]$SwitchCsv = '.\switches.csv',
@@ -62,6 +68,12 @@ param(
     [Alias('Version6100Welle1')][string]$VersionAccessWelle1 = '',
     [Alias('Version6100Welle2')][string]$VersionAccessWelle2 = '',
     [string]$VersionCore = '',
+
+    # VLAN-Phasen: Minuten bis zum automatischen Rollback ohne Bestaetigung (0 = ohne checkpoint auto)
+    [int]$RollbackMin = 5,
+    # VlanSet / VlanRemove: das eine VLAN
+    [int]$VlanId = 0,
+    [string]$VlanName = '',
 
     [string]$Only = '',
     [string]$Gruppe = '',
@@ -391,6 +403,102 @@ function Compress-VlanList([int[]]$Ids) {
     return ($parts -join ',')
 }
 
+# "1,1000-1002,1064" -> 1,1000,1001,1002,1064
+function Expand-VlanList([string]$List) {
+    $out = @()
+    foreach ($part in ($List -split ',')) {
+        $t = $part.Trim()
+        if ($t -match '^(\d+)-(\d+)$') { $out += ([int]$Matches[1])..([int]$Matches[2]) }
+        elseif ($t -match '^\d+$')     { $out += [int]$t }
+        elseif ($t)                    { throw "VLAN-Liste nicht lesbar: '$List'" }
+    }
+    return @($out | Sort-Object -Unique)
+}
+
+# running-config -> Liste der Interfaces mit VLAN-Einstellungen (Access, Native, Allowed = int[] | 'all' | $null)
+function Get-InterfaceVlanInfo([string]$RunningConfig) {
+    $list = @(); $cur = $null
+    foreach ($line in ($RunningConfig -split "`n")) {
+        if ($line -match '^interface\s+(.+?)\s*$') {
+            $cur = [pscustomobject]@{ Name = $Matches[1]; Access = $null; Native = $null; Allowed = $null }
+            $list += $cur; continue
+        }
+        if ($line -match '^\S') { $cur = $null; continue }
+        if (-not $cur) { continue }
+        if     ($line -match '^\s+vlan access (\d+)\s*$')        { $cur.Access = [int]$Matches[1] }
+        elseif ($line -match '^\s+vlan trunk native (\d+)')      { $cur.Native = [int]$Matches[1] }
+        elseif ($line -match '^\s+vlan trunk allowed all\s*$')   { $cur.Allowed = 'all' }
+        elseif ($line -match '^\s+vlan trunk allowed ([\d,\- ]+?)\s*$') { $cur.Allowed = @(Expand-VlanList $Matches[1]) }
+    }
+    return $list
+}
+
+function Get-VlanIdsFromConfig([string]$RunningConfig) {
+    # AOS-CX fasst VLANs ohne Namen zu Bereichen zusammen ("vlan 1,10-20")
+    $out = @()
+    foreach ($line in ($RunningConfig -split "`n")) {
+        if ($line -match '^vlan ([\d,\-]+)\s*$') { $out += Expand-VlanList $Matches[1] }
+    }
+    return @($out | Sort-Object -Unique)
+}
+
+function Save-VlanCsv([object[]]$Vlans, [string]$Path) {
+    $lines = @('ID;Name') + @($Vlans | Sort-Object { [int]$_.ID } | ForEach-Object { "$($_.ID);$($_.Name)" })
+    Set-Content -Path $Path -Value $lines -Encoding ASCII
+}
+
+function Assert-VlanRow($Row, [string]$Source) {
+    if (-not ("$($Row.ID)" -match '^\d+$') -or [int]$Row.ID -lt 2 -or [int]$Row.ID -gt 4094) { throw "VLAN-ID ungueltig ($Source): $($Row.ID)" }
+    if ("$($Row.Name)".Length -gt 32 -or "$($Row.Name)" -notmatch '^[A-Za-z0-9_-]+$') { throw "VLAN-Name ungueltig ($Source): '$($Row.Name)' (max. 32 Zeichen, nur A-Z a-z 0-9 _ -)" }
+}
+
+# Aenderung mit Sicherheitsnetz: checkpoint auto -> Befehle -> Pruefung ueber NEUE Verbindung -> confirm -> write memory.
+# $Verify bekommt die zweite Verbindung und wirft bei Abweichung. Ohne Bestaetigung rollt der Switch selbst zurueck.
+function Invoke-GuardedConfig($Sw, [string[]]$Cfg, [scriptblock]$Verify) {
+    if ($DryRun) {
+        $show = @()
+        if ($RollbackMin -gt 0) { $show += "checkpoint auto $RollbackMin" }
+        $show += $Cfg
+        $show += '# Pruefung ueber zweite SSH-Verbindung (VLANs, Trunk-Ports)'
+        if ($RollbackMin -gt 0) { $show += 'checkpoint auto confirm' }
+        $show += 'write memory'
+        Invoke-ConfigBlock $Sw $show
+        return
+    }
+    $c = Open-CX $Sw.IP
+    try {
+        try {
+            if ($RollbackMin -gt 0) {
+                $cmd = "checkpoint auto $RollbackMin"
+                $o = Invoke-CX $c $cmd 60
+                Assert-NoCliError $o $cmd
+                Write-Host "        Auto-Rollback laeuft: ohne Bestaetigung stellt der Switch nach $RollbackMin min den alten Stand wieder her"
+            }
+            foreach ($cmd in $Cfg) {
+                $o = Invoke-CX $c $cmd 60
+                Assert-NoCliError $o $cmd
+            }
+            # NEUE Verbindung: beweist, dass der Switch nach der Aenderung erreichbar ist
+            $c2 = Open-CX $Sw.IP
+            try { & $Verify $c2 } finally { Close-CX $c2 }
+
+            if ($RollbackMin -gt 0) {
+                $o = Invoke-CX $c 'checkpoint auto confirm' 60
+                Assert-NoCliError $o 'checkpoint auto confirm'
+            }
+            $o = Invoke-CX $c 'write memory' 60
+            Assert-NoCliError $o 'write memory'
+        }
+        catch {
+            if ($RollbackMin -gt 0) {
+                throw "$($Sw.Name): $($_.Exception.Message)  ->  NICHT bestaetigt und nicht gespeichert. Der Switch stellt spaetestens nach $RollbackMin min selbst den alten Stand wieder her. Danach mit 'show running-config' pruefen."
+            }
+            throw "$($Sw.Name): $($_.Exception.Message)"
+        }
+    }
+    finally { Close-CX $c }
+}
+
 # ---------------------------------------------------------------- Phasen
 try {
     Write-Step "Phase $Phase  (DryRun: $([bool]$DryRun))  Ziele: $(($switches | ForEach-Object { $_.Name }) -join ', ')"
@@ -660,41 +768,149 @@ try {
             }
         }
 
-        'VLAN' {
+        { $_ -in 'VLAN', 'VlanSet' } {
+            if ($RollbackMin -lt 0 -or $RollbackMin -gt 60) { throw '-RollbackMin muss zwischen 0 und 60 liegen (0 = ohne Auto-Rollback).' }
             $vlans = @(Import-Csv -Path $VlanCsv -Delimiter ';')
-            foreach ($v in $vlans) {
-                if (-not ($v.ID -match '^\d+$') -or [int]$v.ID -lt 2 -or [int]$v.ID -gt 4094) { throw "VLAN-ID ungueltig: $($v.ID)" }
-                if ($v.Name.Length -gt 32 -or $v.Name -notmatch '^[A-Za-z0-9_-]+$') { throw "VLAN-Name ungueltig: '$($v.Name)'" }
+
+            if ($Phase -eq 'VlanSet') {
+                $new = [pscustomobject]@{ ID = "$VlanId"; Name = $VlanName }
+                Assert-VlanRow $new 'Parameter -VlanId/-VlanName'
+                $old = @($vlans | Where-Object { [int]$_.ID -eq $VlanId })
+                if ($old.Count -gt 0) { Write-Host "VLAN $VlanId vorhanden: Name '$($old[0].Name)' -> '$VlanName'" }
+                else                  { Write-Host "VLAN $VlanId neu: '$VlanName'" }
+                $vlans = @($vlans | Where-Object { [int]$_.ID -ne $VlanId }) + $new
             }
+
+            foreach ($v in $vlans) { Assert-VlanRow $v $VlanCsv }
             $dupId   = $vlans | Group-Object ID   | Where-Object { $_.Count -gt 1 }
             $dupName = $vlans | Group-Object Name | Where-Object { $_.Count -gt 1 }
-            if ($dupId -or $dupName) { throw "Doppelte VLAN-IDs oder -Namen in $VlanCsv" }
+            if ($dupId -or $dupName) { throw "Doppelte VLAN-IDs oder -Namen (vlans.csv bzw. -VlanName)" }
 
-            $ids     = @($vlans | ForEach-Object { [int]$_.ID })
-            $allowed = Compress-VlanList (@(1) + $ids)
-            $trunks  = @()
+            $ids      = @($vlans | ForEach-Object { [int]$_.ID })
+            $expected = @(@(1) + $ids | Sort-Object -Unique)
+            $allowed  = Compress-VlanList $expected
+            $trunks   = @()
             if (Test-Path $TrunkCsv) { $trunks = @(Import-Csv -Path $TrunkCsv -Delimiter ';') }
-            Write-Host "VLANs: $($vlans.Count)   Trunk allowed: $allowed"
+            $rbText = if ($RollbackMin -gt 0) { "$RollbackMin min" } else { 'AUS' }
+            Write-Host "VLANs: $($vlans.Count)   Trunk allowed: $allowed   Auto-Rollback: $rbText"
 
             Confirm-Go "VLANs + Trunks auf $($switches.Count) Switch(es) konfigurieren."
+            if ($Phase -eq 'VlanSet' -and -not $DryRun) {
+                Save-VlanCsv $vlans $VlanCsv
+                Write-Host "vlans.csv aktualisiert (VLAN $VlanId = $VlanName)"
+            }
             foreach ($sw in $switches) {
-                $cmds = @('configure terminal')
-                foreach ($v in $vlans) { $cmds += "vlan $($v.ID)"; $cmds += "name $($v.Name)"; $cmds += 'exit' }
+                # VlanSet schickt nur das eine VLAN (schnell). Die Trunks bekommen immer die vollstaendige Liste.
+                $defs = if ($Phase -eq 'VlanSet') { @($vlans | Where-Object { [int]$_.ID -eq $VlanId }) } else { $vlans }
+                $cfg = @('configure terminal')
+                foreach ($v in $defs) { $cfg += "vlan $($v.ID)"; $cfg += "name $($v.Name)"; $cfg += 'exit' }
                 $ports = @($trunks | Where-Object { $_.IP -eq $sw.IP } |
                            ForEach-Object { $_.Ports -split ',' } |
                            ForEach-Object { $_.Trim() } | Where-Object { $_ })
                 foreach ($port in $ports) {
-                    $cmds += "interface $port"; $cmds += 'vlan trunk native 1'; $cmds += "vlan trunk allowed $allowed"; $cmds += 'exit'
+                    $cfg += "interface $port"; $cfg += 'vlan trunk native 1'; $cfg += "vlan trunk allowed $allowed"; $cfg += 'exit'
                 }
-                $cmds += 'end'; $cmds += 'write memory'
+                $cfg += 'end'
                 Write-Step "$($sw.Name): $($vlans.Count) VLANs, Trunk-Ports: $(if ($ports) { $ports -join ', ' } else { 'keine' })"
-                Invoke-ConfigBlock $sw $cmds
+
+                $verify = {
+                    param($conn)
+                    $sv = Invoke-CX $conn 'show vlan' 30
+                    $missing = @($ids | Where-Object { $sv -notmatch "(?m)^\s*$_\s" })
+                    if ($missing.Count -gt 0) { throw "VLANs fehlen nach dem Push: $($missing -join ', ')" }
+                    foreach ($port in $ports) {
+                        $rc = Invoke-CX $conn "show running-config interface $port" 30
+                        $info = @(Get-InterfaceVlanInfo $rc) | Where-Object { $_.Name -eq $port } | Select-Object -First 1
+                        if (-not $info -or $info.Native -ne 1) { throw "Port $port ist nach dem Push kein Trunk mit native 1" }
+                        if ($info.Allowed -is [string] -or $null -eq $info.Allowed) { throw "Port ${port}: Liste 'vlan trunk allowed' nicht gefunden" }
+                        $notAllowed = @($expected | Where-Object { $info.Allowed -notcontains $_ })
+                        if ($notAllowed.Count -gt 0) { throw "Port ${port}: auf dem Trunk fehlen VLANs: $(Compress-VlanList $notAllowed)" }
+                    }
+                }
+                Invoke-GuardedConfig $sw $cfg $verify
                 if ($DryRun) { continue }
+                Write-Ok "$($sw.Name): alle $($ids.Count) VLANs vorhanden, $($ports.Count) Trunk-Port(s) geprueft, bestaetigt und gespeichert"
+            }
+        }
+
+        'VlanRemove' {
+            if ($RollbackMin -lt 0 -or $RollbackMin -gt 60) { throw '-RollbackMin muss zwischen 0 und 60 liegen (0 = ohne Auto-Rollback).' }
+            if ($VlanId -lt 2 -or $VlanId -gt 4094) { throw 'Parameter -VlanId fehlt oder ist ungueltig (2 bis 4094). VLAN 1 wird nie entfernt.' }
+            $vlans = @(Import-Csv -Path $VlanCsv -Delimiter ';')
+            $inCsv = @($vlans | Where-Object { [int]$_.ID -eq $VlanId })
+            if ($inCsv.Count -eq 0) { Write-Host "Hinweis: VLAN $VlanId steht nicht in $VlanCsv. Es wird trotzdem auf den Switches gesucht." -ForegroundColor Yellow }
+            else { Write-Host "Entferne VLAN $VlanId ($($inCsv[0].Name))" }
+            $rbText = if ($RollbackMin -gt 0) { "$RollbackMin min" } else { 'AUS' }
+            Write-Host "Auto-Rollback: $rbText"
+
+            if ($DryRun) {
+                $trunks = @()
+                if (Test-Path $TrunkCsv) { $trunks = @(Import-Csv -Path $TrunkCsv -Delimiter ';') }
+                Write-Host 'DryRun ohne Verbindung: gezeigt werden die Trunk-Ports aus trunks.csv. Im echten Lauf werden ALLE Trunks genommen, die das VLAN fuehren.'
+                foreach ($sw in $switches) {
+                    $ports = @($trunks | Where-Object { $_.IP -eq $sw.IP } | ForEach-Object { $_.Ports -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                    $cfg = @('configure terminal')
+                    foreach ($port in $ports) { $cfg += "interface $port"; $cfg += "no vlan trunk allowed $VlanId"; $cfg += 'exit' }
+                    $cfg += "no vlan $VlanId"; $cfg += 'end'
+                    Invoke-GuardedConfig $sw $cfg { }
+                }
+                break
+            }
+
+            # 1) Vorabpruefung auf ALLEN Zielen, nur lesend. Erst wenn alles passt, wird irgendwo geaendert.
+            $plan = @(); $blocked = @()
+            foreach ($sw in $switches) {
                 $c = Open-CX $sw.IP
-                try { $sv = Invoke-CX $c 'show vlan' 30 } finally { Close-CX $c }
-                $missing = @($ids | Where-Object { $sv -notmatch "(?m)^\s*$_\s" })
-                if ($missing.Count -gt 0) { throw "$($sw.Name): VLANs fehlen nach dem Push: $($missing -join ', ')" }
-                Write-Ok "$($sw.Name): alle $($ids.Count) VLANs vorhanden"
+                try { $rc = Invoke-CX $c 'show running-config' 90 } finally { Close-CX $c }
+                $ifs    = @(Get-InterfaceVlanInfo $rc)
+                $exists = (Get-VlanIdsFromConfig $rc) -contains $VlanId
+                $inUse  = @($ifs | Where-Object { $_.Access -eq $VlanId -or $_.Native -eq $VlanId })
+                if ($inUse.Count -gt 0) { $blocked += "$($sw.Name): Access-/Native-VLAN an $(($inUse | ForEach-Object { $_.Name }) -join ', ')" }
+                $carry  = @($ifs | Where-Object { $_.Allowed -isnot [string] -and $null -ne $_.Allowed -and $_.Allowed -contains $VlanId })
+                $last   = @($carry | Where-Object { @($_.Allowed).Count -le 1 })
+                if ($last.Count -gt 0) { $blocked += "$($sw.Name): $(($last | ForEach-Object { $_.Name }) -join ', ') fuehrt NUR dieses VLAN (ohne es wuerde der Trunk alle VLANs durchlassen)" }
+                $plan += [pscustomobject]@{ Sw = $sw; Exists = $exists; Carry = @($carry | ForEach-Object { $_.Name }) }
+                Write-Host ("        {0,-14} VLAN vorhanden: {1,-4}  auf Trunks: {2}" -f $sw.Name, $(if ($exists) { 'ja' } else { 'nein' }), $(if ($carry) { ($carry | ForEach-Object { $_.Name }) -join ', ' } else { '-' }))
+            }
+            if ($blocked.Count -gt 0) {
+                throw "VLAN $VlanId kann nicht entfernt werden, es wird noch verwendet. Nichts geaendert. Betroffen: $($blocked -join ' | ')"
+            }
+            $todo = @($plan | Where-Object { $_.Exists -or $_.Carry.Count -gt 0 })
+            if ($todo.Count -eq 0) { Write-Host "VLAN $VlanId ist auf keinem der Switches vorhanden." }
+            else { Confirm-Go "VLAN $VlanId auf $($todo.Count) Switch(es) von den Trunks nehmen und loeschen." }
+
+            # 2) Entfernen, je Switch mit Auto-Rollback
+            foreach ($p in $todo) {
+                $sw = $p.Sw
+                $cfg = @('configure terminal')
+                foreach ($port in $p.Carry) { $cfg += "interface $port"; $cfg += "no vlan trunk allowed $VlanId"; $cfg += 'exit' }
+                if ($p.Exists) { $cfg += "no vlan $VlanId" }
+                $cfg += 'end'
+                Write-Step "$($sw.Name): VLAN $VlanId entfernen, Trunk-Ports: $(if ($p.Carry) { $p.Carry -join ', ' } else { 'keine' })"
+                $carryPorts = $p.Carry
+                $verify = {
+                    param($conn)
+                    $rc2 = Invoke-CX $conn 'show running-config' 90
+                    if ((Get-VlanIdsFromConfig $rc2) -contains $VlanId) { throw "VLAN $VlanId ist nach dem Push noch vorhanden" }
+                    $ifs2 = @(Get-InterfaceVlanInfo $rc2)
+                    foreach ($port in $carryPorts) {
+                        $info = $ifs2 | Where-Object { $_.Name -eq $port } | Select-Object -First 1
+                        if (-not $info -or $info.Allowed -is [string] -or $null -eq $info.Allowed) { throw "Port ${port}: Liste 'vlan trunk allowed' nicht gefunden" }
+                        if ($info.Allowed -contains $VlanId) { throw "Port ${port}: VLAN $VlanId steht noch auf dem Trunk" }
+                        if ($info.Native -eq 1 -and $info.Allowed -notcontains 1) { throw "Port ${port}: VLAN 1 fehlt auf dem Trunk" }
+                    }
+                }
+                Invoke-GuardedConfig $sw $cfg $verify
+                Write-Ok "$($sw.Name): VLAN $VlanId entfernt, bestaetigt und gespeichert"
+            }
+
+            # 3) vlans.csv nachziehen (nur wenn alle aktiven Switches dran waren)
+            if ($inCsv.Count -gt 0) {
+                if ($Only -or $Gruppe) { Write-Host "vlans.csv NICHT geaendert, weil -Only/-Gruppe gesetzt ist. VLAN $VlanId dort von Hand streichen, wenn es ueberall entfernt ist." -ForegroundColor Yellow }
+                else {
+                    Save-VlanCsv @($vlans | Where-Object { [int]$_.ID -ne $VlanId }) $VlanCsv
+                    Write-Host "vlans.csv aktualisiert (VLAN $VlanId gestrichen)"
+                }
             }
         }
     }

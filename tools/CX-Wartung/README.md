@@ -46,13 +46,13 @@ Alle Dateien liegen im Arbeitsordner, Trennzeichen ist das Semikolon. Vorlagen s
 
 Die Reihenfolge der Zeilen ist die Bearbeitungsreihenfolge innerhalb einer Gruppe.
 
-### vlans.csv (nur Phase VLAN)
+### vlans.csv (VLAN-Phasen)
 
-`ID;Name`. IDs 2 bis 4094, Namen max. 32 Zeichen ohne Leerzeichen.
+`ID;Name`. IDs 2 bis 4094, Namen max. 32 Zeichen, nur `A-Z a-z 0-9 - _`. Die Datei ist der Soll-Stand: `VlanSet` und `VlanRemove` schreiben sie selbst fort.
 
-### trunks.csv (nur Phase VLAN)
+### trunks.csv (VLAN-Phasen)
 
-`IP;Ports`. Kommagetrennte Ports je Switch (z. B. `1/1/49,1/1/50`). Diese Ports werden zu Trunks mit `native 1` und allen VLANs aus `vlans.csv` plus VLAN 1. **Achtung:** `vlan trunk native` macht aus einem Access-Port einen Trunk.
+`IP;Ports`. Kommagetrennte Ports je Switch (z. B. `1/1/49,1/1/50`). Diese Ports werden zu Trunks mit `native 1` und allen VLANs aus `vlans.csv` plus VLAN 1. **Achtung:** `vlan trunk native` macht aus einem Access-Port einen Trunk. Fehlt die Datei, werden nur VLANs angelegt und keine Ports angefasst.
 
 ## Phasen
 
@@ -69,10 +69,12 @@ Die Reihenfolge der Zeilen ist die Bearbeitungsreihenfolge innerhalb einer Grupp
 | `Banner` | Leerer Login-Banner (ersetzt den HPE-Standardtext), entfernt den Exec-Banner | nein |
 | `Inventar` | `Rack` → system-location, `Inventar` → system-contact | nein |
 | `STP` | `spanning-tree priority` aus der CSV; prüft danach Bridge- und Root-Priority | nein |
-| `VLAN` | VLANs anlegen, Trunk-Ports setzen, prüft `show vlan` | nein |
+| `VLAN` | Gleicht alle VLANs aus `vlans.csv` ab (anlegen, Namen setzen) und stellt die Ports aus `trunks.csv` auf Trunk. Mit Auto-Rollback, siehe [VLANs pflegen](#vlans-pflegen). | nein |
+| `VlanSet` | Ein VLAN hinzufügen oder umbenennen: `-VlanId`, `-VlanName`. Trägt es in `vlans.csv` ein und bringt es auf alle Switches und Trunks. | nein |
+| `VlanRemove` | Ein VLAN entfernen: `-VlanId`. Prüft vorher alle Switches und bricht ab, wenn noch Ports im VLAN sind. Nimmt es von allen Trunks, löscht es und streicht es aus `vlans.csv`. | nein |
 | `Passwort` | Neues Passwort für den angemeldeten Benutzer. Abfrage zweimal verdeckt, nie im Log. Nach jedem Switch Login-Test mit dem neuen Passwort, beim ersten Fehler Abbruch. | nein |
 
-Jede ändernde Phase speichert mit `write memory`.
+Jede ändernde Phase speichert mit `write memory`. Die VLAN-Phasen speichern erst nach bestandener Prüfung.
 
 ## Parameter
 
@@ -86,6 +88,8 @@ Jede ändernde Phase speichert mit `write memory`.
 | `-Tftp` | – | Pflicht für `Stage1`/`Stage2` |
 | `-ImageAccessWelle1`, `-ImageAccessWelle2`, `-ImageCore` | – | Dateinamen der Images auf dem TFTP-Server |
 | `-VersionAccessWelle1`, `-VersionAccessWelle2`, `-VersionCore` | aus Image-Name | Erwartete Version, z. B. `10.16.1060`. Bei Stage-Phasen aus dem Dateinamen abgeleitet (`PL_10_16_1060.swi` → `10.16.1060`), bei Neustart-Phasen anzugeben. |
+| `-VlanId`, `-VlanName` | – | Das eine VLAN für `VlanSet` (beide) und `VlanRemove` (nur `-VlanId`) |
+| `-RollbackMin` | `5` | VLAN-Phasen: Minuten bis zum automatischen Rollback ohne Bestätigung, 1 bis 60. `0` schaltet `checkpoint auto` ab. |
 | `-Gateway`, `-Dns` | – | Pflicht für `Basis` |
 | `-Ntp` | `pool.ntp.org` | `Basis` |
 | `-Timezone` | `europe/berlin` | `Basis` |
@@ -110,8 +114,49 @@ cxw -Phase Cores  -VersionCore 10.16
 
 Die Stage-Phasen starten nichts neu und können vorab im laufenden Betrieb erfolgen. Jede Phase zuerst mit `-DryRun` und danach mit `-Only <IP>` an einem Switch testen.
 
+## VLANs pflegen
+
+Erstausrollen bzw. kompletter Abgleich nach `vlans.csv` und `trunks.csv`:
+
+```powershell
+cxw -Phase VLAN -DryRun
+cxw -Phase VLAN -Only 10.0.10.22      # Pilot an einem Switch
+cxw -Phase VLAN -Gruppe 1
+```
+
+Nur VLANs anlegen, ohne einen Port anzufassen (z. B. als erster, risikofreier Schritt):
+
+```powershell
+cxw -Phase VLAN -TrunkCsv .\ohne.csv
+```
+
+Später ein einzelnes VLAN auf allen Switches hinzufügen, umbenennen oder entfernen:
+
+```powershell
+cxw -Phase VlanSet    -VlanId 50 -VlanName Gaeste      # neu, oder neuer Name für eine vorhandene ID
+cxw -Phase VlanRemove -VlanId 50
+```
+
+**So arbeiten die VLAN-Phasen je Switch:**
+
+1. `checkpoint auto <RollbackMin>` startet den Rückfall-Timer des Switches.
+2. Die Änderung wird eingespielt.
+3. Das Skript baut eine **neue** SSH-Verbindung auf und prüft: Sind alle VLANs da, sind die Trunk-Ports Trunks mit `native 1`, und führen sie alle VLANs (bzw. das entfernte nicht mehr)?
+4. Nur dann folgen `checkpoint auto confirm` und `write memory`.
+
+Kommt die neue Verbindung nicht zustande oder stimmt die Prüfung nicht, wird nichts bestätigt und nichts gespeichert. Der Switch stellt nach Ablauf der Zeit selbst den alten Stand wieder her, und das Skript stoppt.
+
+**Hinweise:**
+
+- `VlanSet` schickt nur das eine VLAN und setzt auf den Trunks die vollständige Liste. Es setzt voraus, dass `-Phase VLAN` vorher einmal komplett gelaufen ist.
+- `VlanRemove` nimmt das VLAN von **allen** Trunks, die es führen, also auch von solchen, die nicht in `trunks.csv` stehen. Ports, die das VLAN als Access- oder Native-VLAN nutzen, müssen vorher umgestellt werden. VLAN 1 wird nie entfernt.
+- Eine VLAN-ID ändern heißt: entfernen und neu setzen.
+- Mit `-Only` oder `-Gruppe` ändert `VlanRemove` die `vlans.csv` nicht, weil das VLAN dann noch auf anderen Switches liegt.
+- Die Trunk-Umstellung behält VLAN 1 untagged. Liegt das Management in einem anderen VLAN, die `trunks.csv` erst an einem einzelnen Switch testen.
+
 ## Sicherheitsnetz
 
+- **Auto-Rollback bei VLAN-Änderungen:** `checkpoint auto` auf dem Switch, Bestätigung erst nach Prüfung über eine neue Verbindung (siehe [VLANs pflegen](#vlans-pflegen)).
 - **Vorabprüfung:** Vor jedem Neustart prüft das Skript auf allen Zielen, ob die Ziel-Partition die erwartete und fertig verifizierte Version enthält. Passt ein Switch nicht, bricht es ab, bevor irgendein Switch neu startet.
 - **Kein Downgrade:** Switches, die schon mit der Zielversion laufen, werden übersprungen.
 - **Bestätigung:** Vor jedem Neustart und jeder Gruppe muss `JA` eingegeben werden (Groß-/Kleinschreibung beachten).
